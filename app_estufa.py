@@ -23,9 +23,13 @@ st.markdown("""
     </style>
     """, unsafe_allow_html=True)
 
-# 2. Inicializa a flag de controle de acesso
+# 2. Inicializa flags de estado
 if 'autenticado' not in st.session_state:
     st.session_state.autenticado = False
+if 's3_lido_chave' not in st.session_state:
+    st.session_state.s3_lido_chave = None
+if 's3_lido_conteudo' not in st.session_state:
+    st.session_state.s3_lido_conteudo = None
 
 # =========================================================
 # TELA DE LOGIN 
@@ -89,6 +93,11 @@ def salvar_no_s3(df_dados):
         ContentType="application/json",
     )
     return nome_chave
+
+def ler_do_s3(chave):
+    resposta = cliente_s3.get_object(Bucket=BUCKET_S3, Key=chave)
+    texto = resposta["Body"].read().decode("utf-8")
+    return json.loads(texto), texto
 
 # =========================================================
 # CONFIGURAÇÃO MQTT E MEMÓRIA
@@ -158,7 +167,7 @@ with st.sidebar:
         st.download_button(
             label="Descarregar CSV (.csv)",
             data=csv,
-            file_name='dados_estufa_litel.csv',
+            file_name='dados_estufa.csv',
             mime='text/csv',
             use_container_width=True
         )
@@ -168,7 +177,7 @@ with st.sidebar:
     st.divider()
     st.subheader("☁️ Nuvem S3 (Floci)")
     if not st.session_state.historico.empty:
-        if st.button("Salvar Snapshot no S3", use_container_width=True):
+        if st.button("Salvar Snapshot no S3 (PUT)", use_container_width=True):
             try:
                 chave_salva = salvar_no_s3(st.session_state.historico)
                 st.toast(f"Salvo no S3: {chave_salva}", icon="☁️")
@@ -178,9 +187,9 @@ with st.sidebar:
     with st.expander("Arquivos no Bucket"):
         try:
             resp = cliente_s3.list_objects_v2(Bucket=BUCKET_S3, Prefix="estufa/")
-            arquivos = [obj["Key"] for obj in resp.get("Contents", [])]
-            if arquivos:
-                for arq in arquivos:
+            arquivos_sidebar = sorted([obj["Key"] for obj in resp.get("Contents", [])], reverse=True)
+            if arquivos_sidebar:
+                for arq in arquivos_sidebar:
                     st.code(arq, language=None)
             else:
                 st.caption("Nenhum snapshot salvo ainda.")
@@ -243,7 +252,11 @@ if not st.session_state.historico.empty:
     
     st.divider()
     
-    aba1, aba2 = st.tabs(["📊 Análise Térmica e Hídrica", "⚡ Energia e Luminosidade"])
+    aba1, aba2, aba3 = st.tabs([
+        "📊 Análise Térmica e Hídrica",
+        "⚡ Energia e Luminosidade",
+        "☁️ Leitura S3 (GET)"
+    ])
     
     with aba1:
         fig_clima = px.line(
@@ -268,6 +281,48 @@ if not st.session_state.historico.empty:
             )
             fig_bat.update_layout(yaxis_range=[0, 105]) 
             st.plotly_chart(fig_bat, use_container_width=True)
+
+    with aba3:
+        st.subheader("Recuperar Snapshots da Nuvem (Floci S3)")
+        try:
+            resp = cliente_s3.list_objects_v2(Bucket=BUCKET_S3, Prefix="estufa/")
+            arquivos_s3 = sorted([obj["Key"] for obj in resp.get("Contents", [])], reverse=True)
+
+            if arquivos_s3:
+                col_sel, col_btn = st.columns([3, 1])
+                with col_sel:
+                    arquivo_escolhido = st.selectbox(
+                        "Selecione o objeto no bucket:",
+                        arquivos_s3,
+                        label_visibility="collapsed"
+                    )
+                with col_btn:
+                    if st.button("Ler do S3 (GET)", use_container_width=True):
+                        dados_dict, dados_texto = ler_do_s3(arquivo_escolhido)
+                        st.session_state.s3_lido_chave = arquivo_escolhido
+                        st.session_state.s3_lido_conteudo = (dados_dict, dados_texto)
+                        st.toast("Objeto recuperado do S3!", icon="📥")
+
+                if st.session_state.s3_lido_conteudo is not None:
+                    dados_dict, dados_texto = st.session_state.s3_lido_conteudo
+                    nome_download = st.session_state.s3_lido_chave.split("/")[-1]
+
+                    col_info, col_dl = st.columns([3, 1])
+                    with col_info:
+                        st.success(f"Objeto carregado via GET: `{st.session_state.s3_lido_chave}`")
+                    with col_dl:
+                        st.download_button(
+                            label="Baixar JSON",
+                            data=dados_texto.encode("utf-8"),
+                            file_name=nome_download,
+                            mime="application/json",
+                            use_container_width=True
+                        )
+                    st.json(dados_dict)
+            else:
+                st.info("Nenhum arquivo salvo no bucket ainda. Clique em 'Salvar Snapshot no S3 (PUT)' na barra lateral.")
+        except Exception as e:
+            st.warning(f"Não foi possível consultar o Floci na porta 4566: {e}")
 else:
     with st.spinner("A Sincronizar com o Broker MQTT..."):
         time.sleep(1)
